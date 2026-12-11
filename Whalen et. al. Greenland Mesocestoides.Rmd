@@ -1,0 +1,2454 @@
+---
+title: "Whalen et al. Greenland ptarmigan Mesocestoides canislagopodis"
+author: "Connor Whalen"
+date: "2026-09-29"
+output:
+  word_document:
+    toc: true
+    toc_depth: '3'
+  html_document:
+    theme: readable
+    highlight: textmate
+    toc: true
+    toc_float: true
+    toc_depth: 3
+---
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+This is the code associated with the following project:
+Title: First detection of Mesocestoides canislagopodis (Rudolphi, 1810) (Krabbe, 1865) (Cestoda: Mesocestoididae) in Greenland 
+Authors: Connor Whalen, Ellen M. Reese, Malene Simon Hegelund, Aili Lage Labansen, Amy Van Cise, Kristin L. Laidre, Chelsea L. Wood 
+
+
+Load packages (install if needed)
+```{r}
+library(Biostrings)
+library(DECIPHER)
+library(dplyr)
+library(ggbreak)
+library(ggh4x)
+library(ghibli)
+library(janitor)
+library(patchwork)
+library(purrr)
+library(pwalign)
+library(readr)
+library(rentrez)
+library(scales)
+library(ShortRead)
+library(stringr)
+library(tibble)
+library(tidyr)
+library(tidyverse)
+library(viridisLite)
+library(xml2)
+```
+
+Define filepaths
+```{r}
+# need to pull the data from SRA for raw sequences and load them in here
+# path <- "/datasets" 
+# list.files(path)
+
+# All files except the raw sequences are already in the datasets folder
+datasets_dir <- "datasets"
+
+# load each file as needed
+```
+
+
+Set up aesthetic for plots
+```{r}
+# color palette -- hurricane = #CB87B4, control = #F4B95A, drought = #D84D16, flood = #1BB6AF
+# trem = #c9ad79 , meta = #F66387 , mono = #A6E000 , myxo = #07c4c5
+connor_theme <- theme(legend.position = "top", 
+        legend.text = element_text(size = 14),
+        strip.background = element_rect(fill = NA, color = NA),
+        panel.background = element_rect(fill = NA, color = "white"),
+        panel.grid.major = element_blank(),
+        panel.grid.minor = element_blank(),
+        panel.spacing.x = unit(0, "lines"),
+        panel.spacing.y = unit(0, "lines"),
+        axis.text = element_text(size = 12, color = "grey30"),
+        axis.ticks = element_line(size = 0.2, color = "darkgrey"),
+        axis.title = element_text(size = 14, color = "grey15"),
+        legend.title = element_blank(),
+        strip.text = element_text(size = 12))
+my_pal <- tail(ghibli_palette("MarnieMedium1", direction = -1, n = 7, type = "discrete"), 7)
+
+```
+
+Clean and standardize all files
+```{r}
+
+fnFs <- sort(list.files(datasets_dir, pattern = "_R1_001.fastq.gz$", full.names = TRUE))
+fnRs <- sort(list.files(datasets_dir, pattern = "_R2_001.fastq.gz$", full.names = TRUE))
+
+sample.names <- sub("_S[0-9]+_L001_R1_001.fastq.gz$", "", basename(fnFs))
+sample.names
+
+stopifnot(length(fnFs) == length(fnRs))
+stopifnot(length(fnFs) > 0)
+
+reverse_names <- sub("_S[0-9]+_L001_R2_001.fastq.gz$", "", basename(fnRs))
+
+stopifnot(identical(sample.names, reverse_names))
+stopifnot(!anyDuplicated(sample.names))
+
+names(fnFs) <- sample.names
+names(fnRs) <- sample.names
+
+data.frame(sample = sample.names, R1 = basename(fnFs), R2 = basename(fnRs), same_sample = sample.names == reverse_names)
+
+sample.names
+```
+
+Clean reference database to remove all dashes from the sequences:
+```{r}
+input_file <- file.path(datasets_dir,"Worm_Ref_Seqs_NEW.fas")
+
+ref <- readDNAStringSet(input_file, format = "fasta")
+
+original_headers <- names(ref)
+original_sequences <- as.character(ref)
+
+ungapped_sequences <- gsub("-", "", original_sequences)
+
+ref <- DNAStringSet(ungapped_sequences)
+names(ref) <- original_headers
+
+accessions <- sub("^.*_([A-Z]{1,4}[0-9]+\\.[0-9]+)$", "\\1", original_headers)
+
+if (any(accessions == original_headers)) {
+  warning("Some accession IDs could not be extracted:")
+  print(original_headers[accessions == original_headers])
+}
+
+
+get_ncbi_taxonomy <- function(acc) {
+  empty_taxonomy <- setNames(rep("NA", 7), c("kingdom", "phylum", "class", "order", "family", "genus", "species"))
+  tryCatch({
+    summary <- rentrez::entrez_summary(db = "nuccore", id = acc, always_return_list = FALSE)
+    taxid <- summary$taxid
+    if (is.null(taxid) || length(taxid) == 0 ||
+        is.na(taxid) || taxid == 0) {
+      return(empty_taxonomy)
+    }
+
+    tax_xml <- rentrez::entrez_fetch(db = "taxonomy", id = taxid, rettype = "xml", retmode = "xml")
+
+    doc <- xml2::read_xml(tax_xml)
+    taxon <- xml2::xml_find_first(doc, ".//Taxon")
+
+    if (inherits(taxon, "xml_missing")) {
+      return(empty_taxonomy)
+    }
+
+    lineage_nodes <- xml2::xml_find_all(taxon, "./LineageEx/Taxon")
+
+    lineage <- setNames(xml2::xml_text(xml2::xml_find_all(lineage_nodes, "./ScientificName")), xml2::xml_text(xml2::xml_find_all(lineage_nodes, "./Rank")))
+
+    current_rank <- xml2::xml_text(xml2::xml_find_first(taxon, "./Rank"))
+    current_name <- xml2::xml_text(xml2::xml_find_first(taxon, "./ScientificName"))
+    
+    if (length(current_rank) == 1 &&
+        length(current_name) == 1 &&
+        nzchar(current_rank) && nzchar(current_name)) {
+      lineage[current_rank] <- current_name
+    }
+    if ("superkingdom" %in% names(lineage)) {
+      lineage["kingdom"] <- lineage["superkingdom"]
+    }
+    ranks <- c("kingdom", "phylum", "class", "order", "family", "genus", "species")
+    result <- setNames(rep("NA", 7), ranks)
+    for (rank in ranks) {
+      if (rank %in% names(lineage)) {
+        result[rank] <- lineage[rank]
+      }
+    }
+    if (result["species"] != "NA" &&
+        result["genus"] != "NA" &&
+        !startsWith(
+          result["species"],
+          paste0(result["genus"], " "))) {
+      result["species"] <- paste(
+        result["genus"],
+        result["species"])
+    }
+    result
+  }, error = function(e) {
+    message(
+      "Could not retrieve taxonomy for ",
+      acc, ": ", conditionMessage(e))
+    empty_taxonomy
+  })
+}
+unique_accessions <- unique(accessions)
+taxonomy_lookup <- setNames(vector("list", length(unique_accessions)), unique_accessions)
+
+for (i in seq_along(unique_accessions)) {
+
+  acc <- unique_accessions[i]
+
+  if (grepl("^[A-Z]{1,4}[0-9]+\\.[0-9]+$", acc)) {
+    taxonomy_lookup[[acc]] <- get_ncbi_taxonomy(acc)
+    Sys.sleep(0.34)
+
+  } else {
+    taxonomy_lookup[[acc]] <- setNames(rep("NA", 7), c("kingdom", "phylum", "class", "order", "family", "genus", "species"))
+  }
+
+  if (i %% 25 == 0 || i == length(unique_accessions)) {
+    message("Processed ", i, " of ", length(unique_accessions), " accessions")
+  }
+}
+
+taxonomy_matrix <- do.call(
+  rbind,
+  lapply(accessions, function(acc) {
+    taxonomy_lookup[[acc]]
+  }))
+
+taxonomy_headers <- apply(taxonomy_matrix, 1, paste, collapse = ";")
+
+names(ref) <- taxonomy_headers
+
+current_sequences <- as.character(ref)
+
+output_file <- file.path(datasets_dir, "DADA2_NCBI_taxonomy_reference.fasta")
+
+writeXStringSet(ref, filepath = output_file, format = "fasta", width = 100000)
+
+saved_ref <- readDNAStringSet(output_file)
+saved_sequences <- as.character(saved_ref)
+
+missing_taxonomy <- data.frame(accession = accessions, taxonomy = names(ref))
+missing_taxonomy <- missing_taxonomy[grepl("(^|;)NA(;|$)", missing_taxonomy$taxonomy),]
+
+if (nrow(missing_taxonomy) > 0) {
+  print(missing_taxonomy)
+}
+```
+
+Perform final clean on reference database
+```{r}
+ref_dir <- path.expand(datasets_dir)
+refFasta <- file.path(ref_dir, "DADA2_NCBI_taxonomy_reference.fasta")
+refFasta.clean <- file.path(ref_dir, "DADA2_NCBI_taxonomy_reference_cleaned.fasta")
+
+stopifnot(file.exists(refFasta))
+
+ref <- readDNAStringSet(refFasta)
+
+original_n <- length(ref)
+
+headers <- names(ref)
+
+taxonomy_ranks <- strsplit(headers, ";", fixed = TRUE)
+
+has_NA <- vapply(taxonomy_ranks,
+  function(x) any(trimws(x) == "NA" | trimws(x) == ""), logical(1))
+
+ref.noNA <- ref[!has_NA]
+
+sequence_strings <- as.character(ref.noNA)
+keep_unique <- !duplicated(sequence_strings)
+ref.clean <- ref.noNA[keep_unique]
+
+writeXStringSet(ref.clean, filepath = refFasta.clean, format = "fasta")
+```
+Make export table of ref database
+```{r}
+input_file <- file.path(datasets_dir, "Worm_Ref_Seqs_NEW.fas")
+
+ref <- readDNAStringSet(input_file, format = "fasta")
+
+original_headers <- names(ref)
+original_sequences <- as.character(ref)
+
+cat("Original sequences:", length(ref), "\n")
+
+ungapped_sequences <- gsub("-", "", original_sequences)
+
+ref <- DNAStringSet(ungapped_sequences)
+names(ref) <- original_headers
+
+accessions <- sub("^.*_([A-Z]{1,4}[0-9]+\\.[0-9]+)$", "\\1", original_headers)
+
+if (any(accessions == original_headers)) {
+  warning("Some accession IDs could not be extracted:")
+  print(original_headers[accessions == original_headers])
+}
+
+get_ncbi_taxonomy <- function(acc) {
+
+  empty_taxonomy <- setNames(rep("NA", 7), c("kingdom", "phylum", "class", "order","family", "genus", "species"))
+
+  tryCatch({
+
+    summary <- rentrez::entrez_summary(
+      db = "nuccore",
+      id = acc,
+      always_return_list = FALSE)
+
+    taxid <- summary$taxid
+
+    if (is.null(taxid) || length(taxid) == 0 ||
+        is.na(taxid) || taxid == 0) {
+      return(empty_taxonomy)
+    }
+
+    tax_xml <- rentrez::entrez_fetch(db = "taxonomy", id = taxid, rettype = "xml", retmode = "xml")
+
+    doc <- xml2::read_xml(tax_xml)
+    taxon <- xml2::xml_find_first(doc, ".//Taxon")
+
+    if (inherits(taxon, "xml_missing")) {
+      return(empty_taxonomy)
+    }
+
+    lineage_nodes <- xml2::xml_find_all(taxon, "./LineageEx/Taxon")
+
+    lineage <- setNames(xml2::xml_text(xml2::xml_find_all( lineage_nodes, "./ScientificName")), xml2::xml_text(xml2::xml_find_all(lineage_nodes, "./Rank")))
+
+    current_rank <- xml2::xml_text(
+      xml2::xml_find_first(taxon, "./Rank"))
+
+    current_name <- xml2::xml_text(
+      xml2::xml_find_first(taxon, "./ScientificName"))
+    
+    if (length(current_rank) == 1 &&
+        length(current_name) == 1 &&
+        nzchar(current_rank) && nzchar(current_name)) {
+      lineage[current_rank] <- current_name
+    }
+
+    if ("superkingdom" %in% names(lineage)) {
+      lineage["kingdom"] <- lineage["superkingdom"]
+    }
+    ranks <- c(
+      "kingdom", "phylum", "class", "order",
+      "family", "genus", "species")
+    result <- setNames(rep("NA", 7), ranks)
+    for (rank in ranks) {
+      if (rank %in% names(lineage)) {
+        result[rank] <- lineage[rank]
+      }
+    }
+    if (result["species"] != "NA" &&
+        result["genus"] != "NA" &&
+        !startsWith(
+          result["species"],
+          paste0(result["genus"], " "))) 
+      {
+      result["species"] <- paste(
+        result["genus"],
+        result["species"])
+    }
+    result
+  }, error = function(e) {
+    message("Could not retrieve taxonomy for ", acc, ": ", conditionMessage(e)) empty_taxonomy
+  })
+}
+
+unique_accessions <- unique(accessions)
+
+taxonomy_lookup <- setNames(vector("list", length(unique_accessions)), unique_accessions)
+
+for (i in seq_along(unique_accessions)) {
+  acc <- unique_accessions[i]
+
+  if (grepl("^[A-Z]{1,4}[0-9]+\\.[0-9]+$", acc)) {
+    taxonomy_lookup[[acc]] <- get_ncbi_taxonomy(acc)
+    Sys.sleep(0.34)
+
+  } else {
+    taxonomy_lookup[[acc]] <- setNames(rep("NA", 7), c("kingdom", "phylum", "class", "order", "family", "genus", "species"))
+  }
+  if (i %% 25 == 0 || i == length(unique_accessions)) {
+    message("Processed ", i, " of ", length(unique_accessions), " accessions")
+  }
+}
+
+taxonomy_matrix <- do.call(rbind,
+  lapply(accessions, function(acc) {
+    taxonomy_lookup[[acc]]
+  }))
+
+taxonomy_headers <- apply(taxonomy_matrix, 1, paste, collapse = ";")
+
+names(ref) <- taxonomy_headers
+
+taxonomy_ranks <- strsplit(names(ref), ";", fixed = TRUE)
+
+has_NA <- vapply(taxonomy_ranks,
+  function(x) any(trimws(x) == "NA" | trimws(x) == ""),logical(1))
+
+ref.noNA <- ref[!has_NA]
+
+accessions.noNA <- accessions[!has_NA]
+taxonomy.noNA <- taxonomy_matrix[!has_NA, , drop = FALSE]
+
+sequence_strings <- as.character(ref.noNA)
+
+keep_unique <- !duplicated(sequence_strings)
+
+ref.clean <- ref.noNA[keep_unique]
+
+accessions.clean <- accessions.noNA[keep_unique]
+taxonomy.clean <- taxonomy.noNA[keep_unique, , drop = FALSE]
+
+reference_csv <- data.frame(species = taxonomy.clean[, "species"], accession = accessions.clean, sequence = as.character(ref.clean), stringsAsFactors = FALSE)
+
+csv_output <- file.path(datasets_dir, "DADA2_NCBI_taxonomy_reference_cleaned.csv")
+write_csv(reference_csv, csv_output)
+
+```
+
+
+Identify target primers within sequences and remove any sequences that do not contain the target primers:
+```{r}
+primer_F1 <- "TTAAGCYAAGTCTATGTGCTGC"
+primer_R1 <- "GCGGTGTGTACMTGAGCTAAAC"
+
+primer_F1_RC <- as.character(reverseComplement(DNAString(primer_F1)))
+primer_R1_RC <- as.character(reverseComplement(DNAString(primer_R1)))
+
+target_primers <- c(target_F1 = primer_F1, target_R1 = primer_R1, target_F1_RC = primer_F1_RC, target_R1_RC = primer_R1_RC)
+
+# cutadapt_path <- "update to load python on device"
+max_error <- 0.10
+
+path.primer_filtered <- file.path(datasets_dir, "target_primer_filtered_combined")
+
+if (!dir.exists(path.primer_filtered)) {
+  dir.create(path.primer_filtered, recursive = TRUE)
+}
+
+stopifnot(length(fnFs) == length(fnRs))
+stopifnot(length(fnFs) == length(sample.names))
+stopifnot(all(file.exists(fnFs)))
+stopifnot(all(file.exists(fnRs)))
+
+primerFs <- file.path(path.primer_filtered, paste0(sample.names, "_F_target_primer.fastq.gz"))
+
+primerRs <- file.path(path.primer_filtered, paste0(sample.names, "_R_target_primer.fastq.gz"))
+
+old_outputs <- c(primerFs, primerRs)
+old_outputs <- old_outputs[file.exists(old_outputs)]
+
+if (length(old_outputs) > 0) {
+  file.remove(old_outputs)
+}
+
+primer_results <- lapply(seq_along(fnFs), function(i) {
+
+  message("Filtering for full-length target primers: ", sample.names[i])
+
+  out_F <- primerFs[i]
+  out_R <- primerRs[i]
+
+  filter_args <- c(
+
+    "-m", "cutadapt",
+    "-e", as.character(max_error),
+    "--no-indels",
+    "--action=none",
+    "--discard-untrimmed",
+    "--pair-filter=both",
+    "--minimum-length", "0",
+
+    "-b", shQuote(paste0(
+      "target_F1=", primer_F1,
+      ";min_overlap=", nchar(primer_F1))),
+    "-b", shQuote(paste0(
+      "target_R1=", primer_R1,
+      ";min_overlap=", nchar(primer_R1))),
+    "-b", shQuote(paste0(
+      "target_F1_RC=", primer_F1_RC,
+      ";min_overlap=", nchar(primer_F1_RC))),
+    "-b", shQuote(paste0(
+      "target_R1_RC=", primer_R1_RC,
+      ";min_overlap=", nchar(primer_R1_RC))),
+
+    "-B", shQuote(paste0(
+      "target_F1=", primer_F1,
+      ";min_overlap=", nchar(primer_F1))),
+    "-B", shQuote(paste0(
+      "target_R1=", primer_R1,
+      ";min_overlap=", nchar(primer_R1))),
+    "-B", shQuote(paste0(
+      "target_F1_RC=", primer_F1_RC,
+      ";min_overlap=", nchar(primer_F1_RC))),
+    "-B", shQuote(paste0(
+      "target_R1_RC=", primer_R1_RC,
+      ";min_overlap=", nchar(primer_R1_RC))),
+    
+    "-o", shQuote(out_F),
+    "-p", shQuote(out_R),
+    
+    shQuote(fnFs[i]),
+    shQuote(fnRs[i]))
+
+  result <- system2(cutadapt_path, args = filter_args, stdout = TRUE, stderr = TRUE)
+
+  status <- attr(result, "status")
+  if (is.null(status)) {
+    status <- 0
+  }
+  if (status != 0 ||
+      !file.exists(out_F) ||
+      !file.exists(out_R)) {
+    cat(result, sep = "\n")
+    stop(
+      "Full-length target primer filtering failed for: ",
+      sample.names[i])
+  }
+  message("Finished: ", sample.names[i])
+  result
+})
+
+stopifnot(all(file.exists(primerFs)))
+stopifnot(all(file.exists(primerRs)))
+
+cat("\nFull-length target primer filtering complete.\n")
+
+stopifnot(all(file.exists(primerFs)))
+stopifnot(all(file.exists(primerRs)))
+stopifnot(length(primerFs) == length(primerRs))
+
+original_pairs <- vapply(fnFs,
+  function(x) as.numeric(countFastq(x)[1]),
+  numeric(1))
+
+retained_pairs <- vapply(primerFs,
+  function(x) as.numeric(countFastq(x)[1]),
+  numeric(1))
+
+reverse_retained_pairs <- vapply(primerRs,
+  function(x) as.numeric(countFastq(x)[1]),
+  numeric(1))
+
+stopifnot(
+  all(reverse_retained_pairs == retained_pairs))
+
+primer_filter_summary <- data.frame(
+  sample = sample.names,
+  original_pairs = original_pairs,
+  retained_pairs = retained_pairs,
+  removed_pairs = original_pairs - retained_pairs,
+  percent_retained = round(retained_pairs / original_pairs * 100, 2),
+
+  percent_removed = round((original_pairs - retained_pairs) / original_pairs * 100, 2))
+
+print(primer_filter_summary)
+
+# count reads containing each target primer orientation
+check_target_primers <- function(fn, direction) {
+
+  reads <- readFastq(fn)
+  sequences <- sread(reads)
+  data.frame(direction = direction, primer = names(target_primers), reads_with_primer = vapply(
+      target_primers,
+      
+      function(primer) {
+        sum(vcountPattern(primer, sequences, max.mismatch = 2, with.indels = FALSE, fixed = FALSE) > 0)
+      },
+      numeric(1)))
+}
+
+target_primer_check <- bind_rows(
+  lapply(seq_along(primerFs), function(i) {
+    bind_rows(check_target_primers(primerFs[i], "Forward"),
+      check_target_primers(primerRs[i], "Reverse")) %>%
+      mutate(sample = sample.names[i])
+
+  })) %>%
+  select(sample, direction, primer,reads_with_primer)
+
+print(target_primer_check, n = Inf)
+
+check_pair_target_presence <- function(fnF, fnR) {
+
+  reads_F <- readFastq(fnF)
+  reads_R <- readFastq(fnR)
+
+  seq_F <- sread(reads_F)
+  seq_R <- sread(reads_R)
+
+  has_target_F <- Reduce(`|`,
+    lapply(
+      target_primers,
+      function(primer) {
+        vcountPattern(primer, seq_F, max.mismatch = 2, with.indels = FALSE, fixed = FALSE) > 0
+      }))
+
+  has_target_R <- Reduce(`|`,
+    lapply(
+      target_primers,
+      function(primer) {
+        vcountPattern(primer, seq_R, max.mismatch = 2, with.indels = FALSE, fixed = FALSE) > 0
+      }))
+
+  data.frame(retained_pairs = length(has_target_F),
+    forward_with_target = sum(has_target_F),
+    reverse_with_target = sum(has_target_R),
+    either_mate_with_target = sum(
+      has_target_F | has_target_R),
+    neither_mate_with_target = sum(
+      !has_target_F & !has_target_R))
+}
+
+pair_target_verification <- bind_rows(
+  lapply(seq_along(primerFs), function(i) {
+
+    check_pair_target_presence(
+      primerFs[i],
+      primerRs[i]) %>%
+      mutate(sample = sample.names[i])
+
+  })) %>%
+  select(sample, everything())
+
+print(pair_target_verification, n = Inf)
+
+if (all(
+    pair_target_verification$neither_mate_with_target == 0)) 
+  {
+  message("SUCCESS")
+
+} else {
+  message("WARNING")
+
+  print(pair_target_verification %>%
+      filter(neither_mate_with_target > 0))
+}
+
+primer_filter_export <- primer_filter_summary %>%
+  transmute(sample = sample,
+    complete_raw_reads = original_pairs,
+    target_primer_reads_retained = retained_pairs,
+    reads_removed_without_target_primers = removed_pairs,
+    percent_retained_by_target_primer_filter =
+      percent_retained,
+    percent_removed_by_target_primer_filter =
+      percent_removed)
+
+output_summary <- path.expand(datasets_dir, "Target_primer_filter_summary.csv")
+
+dir.create(dirname(output_summary), recursive = TRUE, showWarnings = FALSE)
+
+write.csv(primer_filter_export, output_summary, row.names = FALSE)
+
+pair_target_verification <- bind_rows(
+  lapply(seq_along(primerFs), function(i) {
+
+    check_pair_target_presence(
+      primerFs[i],
+      primerRs[i]) %>%
+      mutate(sample = sample.names[i])
+
+  })) %>%
+  select(sample, everything())
+
+print(pair_target_verification, n = Inf)
+
+# check whether any retained pairs lack target primers
+stopifnot(all(pair_target_verification$neither_mate_with_target == 0))
+```
+
+Remove target primers and adapters from remaining sequences
+```{r}
+FWD_adapter <- "TCGTCGGCAGCGTCAGATGTGTATAAGAGACAG"
+REV_adapter <- "GTCTCGTGGGCTCGGAGATGTGTATAAGAGACAG"
+
+FWD <- "TTAAGCYAAGTCTATGTGCTGC"
+REV <- "GCGGTGTGTACMTGAGCTAAAC"
+
+FWD.RC <- dada2:::rc(FWD)
+REV.RC <- dada2:::rc(REV)
+
+FWD_adapter.RC <- dada2:::rc(FWD_adapter)
+REV_adapter.RC <- dada2:::rc(REV_adapter)
+
+# maximum allowed error rate
+max_error <- 0.10
+
+# cutadapt_path <- "update"
+
+# Forward reads (R1)
+R1.flags <- c(
+  "-g", FWD_adapter,
+  "-g", FWD,
+  "-g", REV,
+  "-a", REV.RC,
+  "-a", REV_adapter.RC,
+  "-a", FWD.RC)
+
+# Reverse reads (R2)
+R2.flags <- c(
+  "-G", REV_adapter,
+  "-G", REV,
+  "-G", FWD,
+  "-A", FWD.RC,
+  "-A", FWD_adapter.RC,
+  "-A", REV.RC)
+
+path.cut <- file.path(path.primer_filtered, "cutadapt")
+
+if (!dir.exists(path.cut)) {
+  dir.create(path.cut, recursive = TRUE)
+}
+
+fnFs.cut <- file.path(path.cut, basename(primerFs))
+fnRs.cut <- file.path(path.cut, basename(primerRs))
+
+stopifnot(length(primerFs) == length(primerRs), length(primerFs) == length(sample.names), all(file.exists(primerFs)), all(file.exists(primerRs)))
+
+# confirm matching forward/reverse sample names
+forward_names <- sub("_F_target_primer.fastq.gz$", "", basename(primerFs))
+reverse_names <- sub("_R_target_primer.fastq.gz$", "", basename(primerRs))
+
+stopifnot(identical(forward_names, reverse_names), identical(forward_names, sample.names))
+
+cutadapt_logs <- vector("list", length(sample.names))
+
+for (i in seq_along(sample.names)) {
+
+  cat("\nProcessing sample", i, "of", length(sample.names), ":", sample.names[i], "\n")
+
+  cutadapt.args <- c(
+    "-m", "cutadapt",
+    R1.flags,
+    R2.flags,
+    "-e", as.character(max_error),
+    "--no-indels",
+    "-n", "4",
+    "-o", shQuote(fnFs.cut[i]),
+    "-p", shQuote(fnRs.cut[i]),
+    shQuote(primerFs[i]),
+    shQuote(primerRs[i]))
+
+  cutadapt.result <- system2(cutadapt_path, args = cutadapt.args, stdout = TRUE, stderr = TRUE)
+  cutadapt.status <- attr(cutadapt.result, "status")
+
+  if (is.null(cutadapt.status)) {
+    cutadapt.status <- 0
+  }
+
+  if (cutadapt.status != 0) {
+    stop(
+      "Cutadapt failed for sample: ",
+      sample.names[i],
+      "\n",
+      paste(cutadapt.result, collapse = "\n"))
+  }
+
+  cutadapt_logs[[i]] <- cutadapt.result
+  cat("Completed:", sample.names[i], "\n")
+}
+
+stopifnot(all(file.exists(fnFs.cut)), all(file.exists(fnRs.cut)))
+
+cat("Forward output files:", sum(file.exists(fnFs.cut)), "\n")
+cat("Reverse output files:", sum(file.exists(fnRs.cut)), "\n")
+
+read_count_summary <- data.frame(
+  sample = sample.names,
+  forward_reads = integer(length(sample.names)),
+  reverse_reads = integer(length(sample.names)))
+
+for (i in seq_along(sample.names)) {
+
+  forward_fastq <- readFastq(fnFs.cut[i])
+  reverse_fastq <- readFastq(fnRs.cut[i])
+
+  read_count_summary$forward_reads[i] <- length(forward_fastq)
+  read_count_summary$reverse_reads[i] <- length(reverse_fastq)
+}
+
+read_count_summary <- read_count_summary %>%
+  mutate(counts_match = forward_reads == reverse_reads, read_pairs = forward_reads)
+
+print(read_count_summary, n = Inf)
+cat("\nSamples with matching paired read counts:", sum(read_count_summary$counts_match), "of", nrow(read_count_summary), "\n")
+
+stopifnot(all(read_count_summary$counts_match))
+write.csv(read_count_summary, file.path(path.cut, "Cutadapt_updated_read_count_summary.csv"), row.names = FALSE)
+log_file <- file.path(path.cut, "Cutadapt_updated_trimming_logs.txt")
+
+sink(log_file)
+
+for (i in seq_along(sample.names)) {
+  cat("\n\n============================================\n")
+  cat("SAMPLE:", sample.names[i], "\n")
+  cat("============================================\n\n")
+  cat(cutadapt_logs[[i]], sep = "\n")
+}
+
+sink()
+```
+
+
+Sanity check to make sure all primers and non primer sequenes are removed:
+```{r}
+stopifnot(length(fnFs.cut) == length(sample.names), length(fnRs.cut) == length(sample.names), all(file.exists(fnFs.cut)), all(file.exists(fnRs.cut)))
+
+primers_to_check <- list(
+  FWD = FWD,
+  FWD_RC = FWD.RC,
+  REV = REV,
+  REV_RC = REV.RC)
+
+inspect_primer_positions <- function(
+    sequences,
+    primer,
+    sample,
+    read_type,
+    primer_name,
+    max_mismatch = 2) 
+  {
+
+  hits <- vmatchPattern(
+    pattern = primer,
+    subject = sequences,
+    max.mismatch = max_mismatch,
+    with.indels = FALSE,
+    fixed = FALSE)
+
+  matched_reads <- which(elementNROWS(hits) > 0)
+
+  if (length(matched_reads) == 0) {
+    return(NULL)
+  }
+
+  results <- lapply(matched_reads, function(i) {
+
+    positions <- start(hits[[i]])
+    ends <- end(hits[[i]])
+    read_length <- width(sequences)[i]
+
+    data.frame(sample = sample,
+      read_type = read_type,
+      primer = primer_name,
+      read_number = i,
+      read_length = read_length,
+      match_start = positions,
+      match_end = ends,
+      position_category = ifelse(
+        positions <= 5,
+        "5-prime end",
+        ifelse(
+          ends >= read_length - 5,
+          "3-prime end",
+          "Internal")))
+  })
+
+  dplyr::bind_rows(results)
+}
+
+all_position_results <- list()
+all_length_results <- list()
+all_read_count_results <- list()
+
+for (i in seq_along(sample.names)) {
+
+  current_sample <- sample.names[i]
+
+  cat("\nchecking sample", i, "of", length(sample.names), ":", current_sample, "\n")
+
+  forward_reads <- readFastq(fnFs.cut[i])
+  reverse_reads <- readFastq(fnRs.cut[i])
+
+  forward_seq <- sread(forward_reads)
+  reverse_seq <- sread(reverse_reads)
+
+  all_read_count_results[[i]] <- data.frame(
+    sample = current_sample,
+    forward_reads = length(forward_seq),
+    reverse_reads = length(reverse_seq),
+    counts_match = length(forward_seq) == length(reverse_seq))
+
+  all_length_results[[i]] <- bind_rows(
+    data.frame(sample = current_sample, read_type = "Forward", read_length = width(forward_seq)),
+    data.frame(sample = current_sample, read_type = "Reverse", read_length = width(reverse_seq)))
+
+  # check all four primer orientations in both read files
+  forward_results <- lapply(
+    names(primers_to_check),
+    function(p) {
+      inspect_primer_positions(
+        sequences = forward_seq,
+        primer = primers_to_check[[p]],
+        sample = current_sample,
+        read_type = "Forward",
+        primer_name = p)
+    })
+
+  reverse_results <- lapply(
+    names(primers_to_check),
+    function(p) {
+      inspect_primer_positions(
+        sequences = reverse_seq,
+        primer = primers_to_check[[p]],
+        sample = current_sample,
+        read_type = "Reverse",
+        primer_name = p)
+    })
+
+  all_position_results[[i]] <- bind_rows(
+    forward_results,
+    reverse_results)
+}
+
+# combine
+position_results_all <- bind_rows(all_position_results)
+read_length_results_all <- bind_rows(all_length_results)
+read_count_results_all <- bind_rows(all_read_count_results)
+
+# summarize
+if (nrow(position_results_all) > 0) {
+
+  primer_summary_all <- position_results_all %>%
+    group_by(read_type, primer, position_category) %>%
+    summarise(reads = n_distinct(paste(sample, read_number, sep = "_")), .groups = "drop") %>%
+    arrange(read_type, primer, position_category)
+
+} else {
+
+  primer_summary_all <- data.frame(
+    read_type = character(),
+    primer = character(),
+    position_category = character(),
+    reads = integer())
+}
+
+print(primer_summary_all, n = Inf)
+
+if (nrow(position_results_all) > 0) {
+
+  primer_summary_by_sample <- position_results_all %>%
+    group_by(sample, read_type, primer, position_category) %>%
+    summarise(reads = n_distinct(read_number), .groups = "drop") %>%
+    arrange(sample, read_type, primer)
+
+} else {
+
+  primer_summary_by_sample <- data.frame(
+    sample = character(),
+    read_type = character(),
+    primer = character(),
+    position_category = character(),
+    reads = integer())
+}
+
+print(primer_summary_by_sample, n = Inf)
+
+# length by sample
+read_length_summary_all <- read_length_results_all %>%
+  group_by(sample, read_type) %>%
+  summarise(total_reads = n(),
+    minimum_length = min(read_length),
+    median_length = median(read_length),
+    mean_length = mean(read_length),
+    maximum_length = max(read_length),
+    reads_under_100_bp = sum(read_length < 100),
+    reads_under_150_bp = sum(read_length < 150),
+    .groups = "drop") %>%
+  arrange(sample, read_type)
+
+print(read_length_summary_all, n = Inf)
+
+overall_length_summary <- read_length_results_all %>%
+  group_by(read_type) %>%
+  summarise(total_reads = n(),
+    minimum_length = min(read_length),
+    median_length = median(read_length),
+    mean_length = mean(read_length),
+    maximum_length = max(read_length),
+    reads_under_100_bp = sum(read_length < 100),
+    percent_under_100_bp = 100 * mean(read_length < 100),
+    reads_under_150_bp = sum(read_length < 150),
+    .groups = "drop")
+
+print(overall_length_summary, n = Inf)
+print(read_count_results_all, n = Inf)
+stopifnot(all(read_count_results_all$counts_match))
+
+total_forward_reads <- sum(read_count_results_all$forward_reads)
+total_reverse_reads <- sum(read_count_results_all$reverse_reads)
+
+write.csv(primer_summary_all, file.path(path.cut, "Updated_Cutadapt_residual_primer_summary.csv"), row.names = FALSE)
+write.csv(primer_summary_by_sample, file.path(path.cut, "Updated_Cutadapt_residual_primer_by_sample.csv"), row.names = FALSE)
+write.csv(position_results_all, file.path(path.cut, "Updated_Cutadapt_primer_match_positions.csv"), row.names = FALSE)
+write.csv(read_length_summary_all, file.path(path.cut, "Updated_Cutadapt_read_length_by_sample.csv"), row.names = FALSE)
+write.csv(overall_length_summary, file.path(path.cut, "Updated_Cutadapt_overall_read_length_summary.csv"), row.names = FALSE)
+write.csv(read_count_results_all, file.path(path.cut, "Updated_Cutadapt_paired_read_counts.csv"), row.names = FALSE)
+```
+
+What percent of total reads still retain primers
+```{r}
+total_residual_primer_matches <- sum(primer_summary_all$reads, na.rm = TRUE)
+
+total_reads <- sum(read_count_results_all$forward_reads + 
+                     read_count_results_all$reverse_reads)
+
+percent_residual_primers <-(total_residual_primer_matches / total_reads) * 100
+
+data.frame(residual_primer_matches = total_residual_primer_matches, total_reads = total_reads, percent_with_residual_primers = percent_residual_primers)
+
+# high side estimate of paired read matches containing primers still, individual sequences could be counted twice, primers could be internal to sequences 
+```
+Check that all adapters have been removed
+```{r}
+adapters_to_check <- list(
+  FWD_adapter = FWD_adapter,
+  FWD_adapter_RC = FWD_adapter.RC,
+  REV_adapter = REV_adapter,
+  REV_adapter_RC = REV_adapter.RC)
+
+inspect_adapter_positions <- function(
+    sequences,
+    sample_name,
+    read_type,
+    adapters_to_check) {
+
+  results <- list()
+
+  for (adapter_name in names(adapters_to_check)) {
+
+    adapter_sequence <- adapters_to_check[[adapter_name]]
+
+    hits <- vmatchPattern(
+      pattern = adapter_sequence,
+      subject = sequences,
+      max.mismatch = 2,
+      with.indels = FALSE,
+      fixed = FALSE)
+
+    for (i in seq_along(hits)) {
+
+      if (length(hits[[i]]) > 0) {
+
+        hit_starts <- start(hits[[i]])
+        hit_ends <- end(hits[[i]])
+
+        read_lengths <- width(sequences)[i]
+
+        position_category <- ifelse(
+          hit_starts <= 5,
+          "5-prime end",
+          ifelse(
+            hit_ends >= read_lengths - 5,
+            "3-prime end",
+            "Internal"))
+
+        results[[length(results) + 1]] <- data.frame(
+          sample = sample_name,
+          read_type = read_type,
+          adapter = adapter_name,
+          read_number = i,
+          read_length = read_lengths,
+          match_start = hit_starts,
+          match_end = hit_ends,
+          position_category = position_category)
+      }
+    }
+  }
+
+  bind_rows(results)
+}
+
+# check all samples for remaining adapters
+adapter_position_results <- list()
+adapter_read_count_results <- list()
+
+for (i in seq_along(fnFs.cut)) {
+
+  sample_name <- sub(
+    "_F_target_primer.fastq.gz$",
+    "",
+    basename(fnFs.cut[i]))
+
+  cat("Checking:", sample_name, "\n")
+
+  forward_reads <- readFastq(fnFs.cut[i])
+  reverse_reads <- readFastq(fnRs.cut[i])
+
+  forward_sequences <- sread(forward_reads)
+  reverse_sequences <- sread(reverse_reads)
+
+  stopifnot(length(forward_sequences) == length(reverse_sequences))
+
+  forward_results <- inspect_adapter_positions(
+    sequences = forward_sequences,
+    sample_name = sample_name,
+    read_type = "Forward",
+    adapters_to_check = adapters_to_check)
+
+  reverse_results <- inspect_adapter_positions(
+    sequences = reverse_sequences,
+    sample_name = sample_name,
+    read_type = "Reverse",
+    adapters_to_check = adapters_to_check)
+
+  adapter_position_results[[i]] <- bind_rows(
+    forward_results,
+    reverse_results)
+
+  adapter_read_count_results[[i]] <- data.frame(
+    sample = sample_name,
+    forward_reads = length(forward_sequences),
+    reverse_reads = length(reverse_sequences),
+    counts_match = length(forward_sequences) ==
+      length(reverse_sequences))
+}
+
+# combine
+adapter_position_results_all <- bind_rows(adapter_position_results)
+adapter_read_count_results_all <- bind_rows(adapter_read_count_results)
+
+adapter_summary_all <- adapter_position_results_all %>%
+  distinct(sample, read_type, adapter, read_number, position_category) %>%
+  group_by(read_type, adapter, position_category) %>%
+  summarise(reads = n(), .groups = "drop") %>%
+  arrange(read_type, adapter, position_category)
+
+adapter_summary_by_sample <- adapter_position_results_all %>%
+  distinct(sample, read_type, adapter, read_number,
+    position_category) %>%
+  group_by(sample, read_type, adapter,
+    position_category) %>%
+  summarise(reads = n(), .groups = "drop") %>%
+  arrange(sample, read_type, adapter)
+
+unique_reads_with_adapters <- adapter_position_results_all %>%
+  distinct(sample, read_type, read_number)
+
+total_adapter_reads <- nrow(unique_reads_with_adapters)
+
+total_individual_reads <- sum(adapter_read_count_results_all$forward_reads + 
+                                adapter_read_count_results_all$reverse_reads)
+
+percent_adapter_reads <- (total_adapter_reads / total_individual_reads) * 100
+
+adapter_overall_summary <- data.frame(
+  unique_reads_with_residual_adapters = total_adapter_reads,
+  total_individual_reads = total_individual_reads,
+  percent_with_residual_adapters = percent_adapter_reads)
+
+write.csv(adapter_summary_all, file.path(path.cut, "Residual_adapter_summary.csv"), row.names = FALSE)
+write.csv(adapter_summary_by_sample, file.path(path.cut, "Residual_adapter_by_sample.csv"), row.names = FALSE)
+write.csv(adapter_position_results_all, file.path(path.cut, "Residual_adapter_match_positions.csv"), row.names = FALSE)
+write.csv(adapter_overall_summary, file.path(path.cut, "Residual_adapter_overall_summary.csv"), row.names = FALSE)
+write.csv(adapter_read_count_results_all, file.path(path.cut, "Residual_adapter_paired_read_counts.csv"), row.names = FALSE)
+
+```
+Remove all sequences that had no trimming happen to them, i.e. ones that had no detectable primers or adapters to begin with. This may have already been done by our inital steps, but we want to make sure. 
+```{r}
+sequences_to_check <- c(
+  FWD,
+  FWD.RC,
+  REV,
+  REV.RC,
+  FWD_adapter,
+  FWD_adapter.RC,
+  REV_adapter,
+  REV_adapter.RC)
+
+names(sequences_to_check) <- c(
+  "FWD",
+  "FWD_RC",
+  "REV",
+  "REV_RC",
+  "FWD_adapter",
+  "FWD_adapter_RC",
+  "REV_adapter",
+  "REV_adapter_RC")
+
+max_mismatches <- 2
+
+path.evidence_filtered <- file.path(
+  path.cut,
+  "reads_with_primer_adapter_evidence")
+
+if (!dir.exists(path.evidence_filtered)) {
+  dir.create(path.evidence_filtered, recursive = TRUE)
+}
+
+fnFs.evidence <- file.path(path.evidence_filtered, basename(fnFs.cut))
+fnRs.evidence <- file.path(path.evidence_filtered, basename(fnRs.cut))
+
+find_sequence_evidence <- function(sequences) {
+
+  evidence <- rep(FALSE, length(sequences))
+
+  for (pattern in sequences_to_check) {
+
+    hits <- vcountPattern(
+      pattern = pattern,
+      subject = sequences,
+      max.mismatch = max_mismatches,
+      with.indels = FALSE,
+      fixed = FALSE)
+
+    evidence <- evidence | (hits > 0)
+  }
+  evidence
+}
+
+filter_summary <- vector("list", length(primerFs))
+
+for (i in seq_along(primerFs)) {
+
+  sample_name <- sub(
+    "_F_target_primer.fastq.gz$",
+    "",
+    basename(primerFs[i]))
+
+  cat("\nProcessing:", sample_name, "\n")
+
+  original_F <- readFastq(primerFs[i])
+  original_R <- readFastq(primerRs[i])
+
+  trimmed_F <- readFastq(fnFs.cut[i])
+  trimmed_R <- readFastq(fnRs.cut[i])
+
+  stopifnot(
+    length(original_F) == length(original_R),
+    length(trimmed_F) == length(trimmed_R),
+    length(original_F) == length(trimmed_F))
+
+  forward_evidence <- find_sequence_evidence(sread(original_F))
+
+  reverse_evidence <- find_sequence_evidence(sread(original_R))
+
+  # retain the pair if either mate contained evidence
+  keep_pair <- forward_evidence | reverse_evidence
+
+  filtered_F <- trimmed_F[keep_pair]
+  filtered_R <- trimmed_R[keep_pair]
+
+  writeFastq(filtered_F, file = fnFs.evidence[i], compress = TRUE)
+
+  writeFastq(filtered_R, file = fnRs.evidence[i], compress = TRUE)
+
+  total_pairs <- length(keep_pair)
+  retained_pairs <- sum(keep_pair)
+  removed_pairs <- sum(!keep_pair)
+
+  filter_summary[[i]] <- data.frame(
+    sample = sample_name,
+    original_pairs = total_pairs,
+    retained_pairs = retained_pairs,
+    removed_pairs = removed_pairs,
+    percent_retained = 100 * retained_pairs / total_pairs,
+    percent_removed = 100 * removed_pairs / total_pairs)
+
+  cat("Original pairs:", total_pairs,
+    "\nRetained pairs:", retained_pairs,
+    "\nRemoved pairs:", removed_pairs,
+    "\n")
+
+  rm(original_F, original_R,
+    trimmed_F, trimmed_R,
+    filtered_F, filtered_R,
+    forward_evidence, reverse_evidence,
+    keep_pair)
+
+  gc()
+}
+
+filter_summary_all <- bind_rows(filter_summary)
+
+overall_filter_summary <- filter_summary_all %>%
+  summarise(original_pairs = sum(original_pairs),
+    retained_pairs = sum(retained_pairs),
+    removed_pairs = sum(removed_pairs),
+    percent_retained = 100 * retained_pairs / original_pairs,
+    percent_removed = 100 * removed_pairs / original_pairs)
+
+print(filter_summary_all)
+print(overall_filter_summary)
+
+stopifnot(all(file.exists(fnFs.evidence)), all(file.exists(fnRs.evidence)))
+
+output_count_check <- data.frame(
+  sample = filter_summary_all$sample,
+  forward_reads = sapply(fnFs.evidence,
+    function(x) length(readFastq(x))),
+  reverse_reads = sapply(fnRs.evidence,
+    function(x) length(readFastq(x)))) %>%
+  mutate(counts_match = forward_reads == reverse_reads)
+
+print(output_count_check)
+stopifnot(all(output_count_check$counts_match))
+
+write.csv(filter_summary_all, file.path(path.evidence_filtered, "Primer_adapter_evidence_filter_by_sample.csv"), row.names = FALSE)
+write.csv(overall_filter_summary, file.path(path.evidence_filtered, "Primer_adapter_evidence_filter_overall.csv"), row.names = FALSE)
+write.csv(output_count_check, file.path(path.evidence_filtered, "Primer_adapter_evidence_paired_read_check.csv"), row.names = FALSE)
+
+# nothing additional removed, all filters pass 
+```
+Remove zero length reads 
+```{r}
+stopifnot(all(file.exists(fnFs.evidence)), all(file.exists(fnRs.evidence)))
+
+# check forward reads
+for (i in seq_len(min(5, length(fnFs.evidence)))) {
+  message("Checking forward: ", basename(fnFs.evidence[i]))
+  print(try(plotQualityProfile(fnFs.evidence[i])))
+}
+
+# check reverse reads
+for (i in seq_len(min(5, length(fnRs.evidence)))) {
+  message("Checking reverse: ", basename(fnRs.evidence[i]))
+  print(try(plotQualityProfile(fnRs.evidence[i])))
+}
+
+
+for (i in seq_along(fnFs.evidence)) {
+
+  message("Checking: ", sample.names[i])
+
+  F <- readFastq(fnFs.evidence[i])
+  R <- readFastq(fnRs.evidence[i])
+
+  cat("Forward reads:", length(F), "\n",
+    "Reverse reads:", length(R), "\n",
+    "Forward quality lengths match:",
+    all(width(sread(F)) == width(quality(F))), "\n",
+    "Reverse quality lengths match:",
+    all(width(sread(R)) == width(quality(R))), "\n\n")
+  stopifnot(length(F) == length(R))
+}
+
+reads <- readFastq(fnFs.evidence[[1]])
+quality_scores <- as(quality(reads), "matrix")
+read_lengths <- width(sread(reads))
+
+table(read_lengths == 0)
+
+check_empty_reads <- function(fn) {
+
+  reads <- readFastq(fn)
+  read_lengths <- width(sread(reads))
+
+  data.frame(
+    file = basename(fn),
+    total_reads = length(reads),
+    empty_reads = sum(read_lengths == 0),
+    nonempty_reads = sum(read_lengths > 0),
+    percent_empty = if (length(reads) > 0) {
+      round(100 * sum(read_lengths == 0) / length(reads), 2)
+    } else {
+      NA_real_
+    })
+}
+
+empty_read_summary <- bind_rows(
+  lapply(seq_along(sample.names), function(i) {
+
+    forward_results <- check_empty_reads(fnFs.evidence[i])
+    reverse_results <- check_empty_reads(fnRs.evidence[i])
+
+    rbind(cbind(sample = sample.names[i], direction = "Forward", forward_results),
+      cbind(sample = sample.names[i], direction = "Reverse", reverse_results))
+  }))
+
+print(empty_read_summary)
+
+empty_read_summary %>%
+  group_by(direction) %>%
+  summarise(total_reads = sum(total_reads),
+    empty_reads = sum(empty_reads),
+    nonempty_reads = sum(nonempty_reads),
+    percent_empty = round(100 * empty_reads / total_reads,4),
+    .groups = "drop") %>%
+  print()
+
+first_forward <- readFastq(fnFs.evidence[1])
+first_reverse <- readFastq(fnRs.evidence[1])
+
+data.frame(sample = sample.names[1],
+  direction = c("Forward", "Reverse"),
+  file = c(fnFs.evidence[1], fnRs.evidence[1]),
+  total_reads = c(length(first_forward), length(first_reverse)),
+  empty_reads = c(sum(width(sread(first_forward)) == 0), sum(width(sread(first_reverse)) == 0)))
+
+empty_read_summary %>%
+  filter(sample == sample.names[1]) %>%
+  select(sample, direction, total_reads, empty_reads, nonempty_reads, percent_empty) %>%
+  print()
+
+path.zero_length <- file.path(path.evidence_filtered, "zero_length_filtered")
+
+if (!dir.exists(path.zero_length)) {
+  dir.create(path.zero_length, recursive = TRUE)
+}
+
+fnFs.zero <- file.path(path.zero_length, paste0(sample.names, "_F_zero_length_filtered.fastq.gz"))
+fnRs.zero <- file.path(path.zero_length, paste0(sample.names, "_R_zero_length_filtered.fastq.gz"))
+
+empty_pair_summary <- vector("list", length(sample.names))
+
+for (i in seq_along(sample.names)) {
+
+  message("Filtering zero-length reads: ", sample.names[i])
+
+  reads_F <- readFastq(fnFs.evidence[i])
+  reads_R <- readFastq(fnRs.evidence[i])
+
+  # confirm paired read counts match
+  if (length(reads_F) != length(reads_R)) {
+    stop(
+      "Forward and reverse read counts do not match for: ",
+      sample.names[i])
+  }
+
+  lengths_F <- width(sread(reads_F))
+  lengths_R <- width(sread(reads_R))
+
+  # retain only pairs where both reads have nonzero length
+  keep_pairs <- lengths_F > 0 & lengths_R > 0
+
+  if (file.exists(fnFs.zero[i])) {
+    file.remove(fnFs.zero[i])
+  }
+
+  if (file.exists(fnRs.zero[i])) {
+    file.remove(fnRs.zero[i])
+  }
+
+  writeFastq(reads_F[keep_pairs], file = fnFs.zero[i], compress = TRUE)
+
+  writeFastq(reads_R[keep_pairs], file = fnRs.zero[i], compress = TRUE)
+  
+  empty_pair_summary[[i]] <- data.frame(
+    sample = sample.names[i],
+    original_pairs = length(reads_F),
+    retained_pairs = sum(keep_pairs),
+    removed_pairs = sum(!keep_pairs),
+    percent_removed = round(100 * mean(!keep_pairs),4))
+  rm(reads_F, reads_R, lengths_F, lengths_R, keep_pairs)
+  gc()
+}
+
+empty_pair_summary <- bind_rows(empty_pair_summary)
+
+print(empty_pair_summary)
+
+overall_zero_length_summary <- empty_pair_summary %>%
+  summarise(original_pairs = sum(original_pairs),
+    retained_pairs = sum(retained_pairs),
+    removed_pairs = sum(removed_pairs),
+    percent_removed = round(100 * removed_pairs / original_pairs,4))
+
+print(overall_zero_length_summary)
+
+empty_pair_export <- empty_pair_summary %>%
+  transmute(
+    sample = sample,
+    reads.in = original_pairs,
+    zero_length_read_pairs_removed = removed_pairs,
+    reads.out = retained_pairs,
+    percent.removed = percent_removed)
+
+write.csv(empty_pair_export, file.path(path.zero_length, "Zero_length_read_filtering_summary.csv"), row.names = FALSE)
+write.csv(overall_zero_length_summary, file.path(path.zero_length, "Zero_length_read_filtering_overall_summary.csv"), row.names = FALSE)
+
+print(empty_pair_export)
+
+stopifnot(all(file.exists(fnFs.zero)), all(file.exists(fnRs.zero)))
+
+final_read_counts <- data.frame(
+  sample = sample.names,
+  forward_reads = sapply(fnFs.zero,
+    function(x) length(readFastq(x))),
+  reverse_reads = sapply(fnRs.zero,
+    function(x) length(readFastq(x)))) %>%
+  mutate(counts_match = forward_reads == reverse_reads)
+
+print(final_read_counts)
+stopifnot(all(final_read_counts$counts_match))
+```
+Plot quality scores
+```{r}
+pF <- plotQualityProfile(fnFs.zero[1:6])
+pR <- plotQualityProfile(fnRs.zero[1:6])
+
+p_quality <- pF / pR
+p_quality
+
+ggsave(filename = "quality_scores_after_trimming.jpeg", plot = p_quality, width = 10, height = (9/16) * 10, dpi = 1000)
+```
+Filter and trim
+```{r}
+path.quality_filtered <- file.path(path.zero_length, "quality_filtered")
+
+if (!dir.exists(path.quality_filtered)) {
+  dir.create(path.quality_filtered, recursive = TRUE)
+}
+
+filtFs <- file.path(path.quality_filtered, paste0(sample.names, "_F_quality_filtered.fastq.gz"))
+
+filtRs <- file.path(path.quality_filtered, paste0(sample.names, "_R_quality_filtered.fastq.gz"))
+
+names(filtFs) <- sample.names
+names(filtRs) <- sample.names
+
+out <- filterAndTrim(
+  fnFs.zero,
+  filtFs,
+  fnRs.zero,
+  filtRs,
+  truncLen = c(0, 0),
+  maxN = 0,
+  maxEE = c(2, 2),
+  truncQ = 2,
+  rm.phix = TRUE,
+  compress = TRUE,
+  multithread = 2)
+
+out
+dim(out)
+
+out_table <- as.data.frame(out)
+out_table$sample <- rownames(out_table)
+rownames(out_table) <- NULL
+
+out_table <- out_table[, c("sample", "reads.in", "reads.out")]
+
+write.csv(out_table, file.path(path.quality_filtered, "filterAndTrim_output.csv"), row.names = FALSE)
+
+total_reads_in <- sum(out[, "reads.in"])
+total_reads_out <- sum(out[, "reads.out"])
+
+total_reads_removed <- total_reads_in - total_reads_out
+percent_removed <- (total_reads_removed / total_reads_in) * 100
+
+overall_summary <- data.frame(
+  total_reads_in = total_reads_in,
+  total_reads_out = total_reads_out,
+  total_reads_removed = total_reads_removed,
+  percent_removed = percent_removed)
+
+overall_summary
+
+write.csv(overall_summary, file.path(path.quality_filtered, "filterAndTrim_overall_summary.csv"), row.names = FALSE)
+```
+Learn errors
+```{r}
+errF <- learnErrors(filtFs, multithread = 2)
+errR <- learnErrors(filtRs, multithread = 2)
+
+p_errors <- plotErrors(errF, nominalQ = TRUE)
+p_errors
+
+ggsave(filename = file.path(path.quality_filtered, "error_rates.jpeg"), plot = p_errors, width = 10, height = (9/16) * 10, dpi = 1000)
+```
+Sample inference
+```{r}
+dadaFs <- dada(filtFs, err = errF, multithread = 2)
+dadaFs[[1]]
+
+dadaRs <- dada(filtRs, err = errR, multithread = 2)
+dadaRs[[1]]
+
+# check it worked
+stopifnot(length(dadaFs) == length(sample.names), length(dadaRs) == length(sample.names))
+
+names(dadaFs) <- sample.names
+names(dadaRs) <- sample.names
+
+inference_summary <- data.frame(sample = sample.names,
+
+  forward_unique_sequences = sapply(dadaFs,
+    function(x) length(x$clustering$sequence)),
+
+  reverse_unique_sequences = sapply(dadaRs,
+    function(x) length(x$clustering$sequence)))
+
+inference_summary
+
+write.csv(inference_summary, file.path(path.quality_filtered, "sample_inference_summary.csv"), row.names = FALSE)
+```
+Merge sequences
+```{r}
+mergers <- mergePairs(dadaFs, filtFs, dadaRs, filtRs,verbose = TRUE)
+
+names(mergers) <- sample.names
+
+head(mergers[[1]])
+mergers[[1]]
+summary(sapply(mergers, nrow))
+sapply(mergers, function(x) sum(x$abundance))
+
+merge_summary <- data.frame(
+  sample = sample.names,
+  filtered = out[, "reads.out"],
+  merged = sapply(mergers,
+    function(x) sum(x$abundance)))
+
+merge_summary$percent_merged <- (100 * merge_summary$merged / merge_summary$filtered)
+
+merge_summary
+
+write.csv(merge_summary, file.path(path.quality_filtered, "merge_summary.csv"), row.names = FALSE)
+
+total_filtered <- sum(merge_summary$filtered)
+total_merged <- sum(merge_summary$merged)
+
+overall_merge_summary <- data.frame(total_filtered = total_filtered, total_merged = total_merged,
+                                    total_unmerged = total_filtered - total_merged,
+                                    percent_merged = 100 * total_merged / total_filtered)
+
+overall_merge_summary
+
+write.csv(overall_merge_summary, file.path(path.quality_filtered, "overall_merge_summary.csv"), row.names = FALSE)
+
+```
+Check lengths of merged sequences
+```{r}
+merged_lengths <- bind_rows(
+  lapply(seq_along(mergers), function(i) {
+    data.frame(
+      sample = names(mergers)[i],
+      sequence = mergers[[i]]$sequence,
+      abundance = mergers[[i]]$abundance,
+      sequence_length = nchar(mergers[[i]]$sequence))
+
+  }))
+
+merged_lengths <- merged_lengths %>%
+  mutate(length_range = case_when(
+      sequence_length < 100 ~ "Under 100 bp",
+      sequence_length >= 100 & sequence_length <= 111 ~ "100-111 bp",
+      sequence_length >= 112 & sequence_length <= 150 ~ "112-150 bp",
+      sequence_length > 150 & sequence_length <= 200 ~ "151-200 bp",
+      sequence_length > 200 ~ "Over 200 bp"),
+    length_range = factor(
+      length_range,
+      levels = c(
+        "Under 100 bp",
+        "100-111 bp",
+        "112-150 bp",
+        "151-200 bp",
+        "Over 200 bp")))
+
+merged_reads_by_length <- merged_lengths %>%
+  group_by(sample, length_range) %>%
+  summarise(merged_reads = sum(abundance), .groups = "drop") %>%
+  pivot_wider(names_from = length_range, values_from = merged_reads, values_fill = 0, names_expand = TRUE)
+
+merged_reads_by_length
+
+unique_sequences_by_length <- merged_lengths %>%
+  group_by(sample, length_range) %>%
+  summarise(unique_sequences = n(), .groups = "drop") %>%
+  pivot_wider(names_from = length_range, values_from = unique_sequences, values_fill = 0,names_expand = TRUE)
+
+unique_sequences_by_length
+
+overall_length_summary <- merged_lengths %>%
+  group_by(length_range) %>%
+  summarise(unique_sequences = n(), merged_reads = sum(abundance), .groups = "drop")
+
+overall_length_summary
+
+write.csv(merged_reads_by_length, file.path(path.quality_filtered, "merged_reads_by_length_range.csv"), row.names = FALSE)
+write.csv(unique_sequences_by_length, file.path(path.quality_filtered, "unique_merged_sequences_by_length_range.csv"), row.names = FALSE)
+write.csv(overall_length_summary, file.path(path.quality_filtered, "overall_merged_sequence_lengths.csv"), row.names = FALSE)
+
+```
+Construct sequence table
+```{r}
+seqtab <- makeSequenceTable(mergers)
+
+dim(seqtab)
+
+table(nchar(getSequences(seqtab)))
+
+seq_lengths <- nchar(getSequences(seqtab))
+
+table(cut(seq_lengths,
+  breaks = c(-Inf, 99, 111, 150, 200, Inf),
+  labels = c("Under 100", "100-111", "112-150", "151-200", "Over 200")))
+```
+Filter sequences based on length to only retain 100-111 bp length sequences
+```{r}
+# Filter sequence table to retain sequences 100-111 bp
+seq_lengths <- nchar(getSequences(seqtab))
+
+seqtab.filtered <- seqtab[, seq_lengths >= 100 & seq_lengths <= 111, drop = FALSE]
+
+dim(seqtab)
+dim(seqtab.filtered)
+
+table(nchar(getSequences(seqtab.filtered)))
+
+# number of ASVs removed
+ncol(seqtab) - ncol(seqtab.filtered)
+```
+Remove chimeras
+```{r}
+seqtab.nochim <- removeBimeraDenovo(seqtab.filtered, method = "consensus", multithread = 2, verbose = TRUE)
+
+dim(seqtab.nochim)
+sum(seqtab.nochim) / sum(seqtab.filtered)
+table(nchar(getSequences(seqtab.nochim)))
+sum(seqtab.nochim)
+
+
+asv_lengths <- data.frame(length = nchar(getSequences(seqtab.nochim)), abundance = colSums(seqtab.nochim))
+
+asv_lengths <- asv_lengths[order(asv_lengths$length), ]
+asv_lengths
+
+asv_lengths %>%
+  group_by(length) %>%
+  summarise(ASVs = n(), reads = sum(abundance), .groups = "drop") %>%
+  arrange(length)
+
+ggplot(asv_lengths, aes(x = length, y = abundance)) +
+  geom_point() +
+  scale_y_log10() +
+  labs(x = "ASV length (bp)", y = "ASV abundance (log10)", title = "ASV length vs abundance") +
+  theme_minimal()
+
+sum(asv_lengths$abundance)
+
+asv_lengths %>%
+  summarise(total_reads = sum(abundance), reads_100_111bp = sum(abundance[length >= 100 & length <= 111]), percent_100_111bp = 100 * reads_100_111bp / total_reads)
+
+dim(seqtab.nochim)
+table(nchar(getSequences(seqtab.nochim)))
+
+asv_lengths <- tibble(asv = colnames(seqtab.nochim), length = nchar(colnames(seqtab.nochim)))
+
+asv_lengths %>%
+  summarise(total_ASVs = n(), ASVs_under_100 = sum(length < 100), ASVs_100_111 = sum(length >= 100 & length <= 111), ASVs_over_111 = sum(length > 111))
+
+```
+Calculate total reads in merged non-chimeric sequences
+```{r}
+asv_read_table <- as.data.frame(t(seqtab.nochim))
+
+asv_read_table$ASV <- paste0("ASV_", seq_len(nrow(asv_read_table)))
+asv_read_table$sequence <- rownames(asv_read_table)
+asv_read_table$length <- nchar(asv_read_table$sequence)
+
+asv_read_table$total_reads <- rowSums(asv_read_table[, sample.names, drop = FALSE])
+
+asv_read_table <- asv_read_table %>%
+  select(ASV, sequence, length, all_of(sample.names), total_reads) %>%
+  arrange(desc(total_reads))
+
+asv_read_table
+
+write.csv(asv_read_table, file.path(path.quality_filtered, "nonchimeric_ASV_read_counts_all_samples.csv"), row.names = FALSE)
+```
+
+
+Assign Taxonomy - prepare final sequence table non-1000 read filtered results and assign taxonomy, then pair samples back to ASVs and taxonomy 
+```{r}
+seqtab.non1000 <- seqtab.nochim[,colSums(seqtab.nochim) > 0, drop = FALSE]
+
+asv_sequences <- colnames(seqtab.non1000)
+
+asv_key <- data.frame(ASV = paste0("ASV_", seq_along(asv_sequences)), asv_sequence = asv_sequences, stringsAsFactors = FALSE)
+
+
+head(asv_key)
+
+refFasta <- path.expand(datasets_dir, "DADA2_NCBI_taxonomy_reference_cleaned.fasta")
+
+stopifnot(file.exists(refFasta))
+ref_lines <- readLines(refFasta)
+
+
+# assign taxonomy
+taxa <- assignTaxonomy(asv_sequences, refFasta, multithread = 2, tryRC = FALSE, minBoot = 95)
+
+print(dim(taxa))
+
+taxa_df <- as.data.frame(taxa, stringsAsFactors = FALSE) %>%
+  rownames_to_column("asv_sequence")
+
+stopifnot(setequal(asv_key$asv_sequence, taxa_df$asv_sequence))
+
+taxa_df <- taxa_df %>%
+  left_join(asv_key, by = "asv_sequence") %>%
+  select(ASV, asv_sequence, everything())
+
+head(taxa_df)
+
+sample_asv <- as.data.frame(seqtab.non1000) %>%
+  rownames_to_column("sample") %>%
+  pivot_longer(cols = -sample, names_to = "asv_sequence",values_to = "reads") %>%
+  filter(reads > 0)
+
+# join identifiers
+sample_taxonomy <- sample_asv %>%
+  left_join(asv_key, by = "asv_sequence") %>%
+  left_join(taxa_df, by = c("asv_sequence", "ASV"), suffix = c("", ".taxonomy")) %>%
+  select(
+    sample,
+    ASV,
+    asv_sequence,
+    reads,
+    Kingdom,
+    Phylum,
+    Class,
+    Order,
+    Family,
+    Genus,
+    Species) %>%
+  arrange(sample, ASV)
+
+stopifnot(n_distinct(sample_taxonomy$ASV) == ncol(seqtab.non1000))
+stopifnot(!any(is.na(sample_taxonomy$ASV)))
+stopifnot(sum(sample_taxonomy$reads) == sum(seqtab.non1000))
+
+asv_taxonomy_summary <- sample_taxonomy %>%
+  distinct(
+    ASV,
+    asv_sequence,
+    Kingdom,
+    Phylum,
+    Class,
+    Order,
+    Family,
+    Genus,
+    Species) %>%
+  arrange(ASV)
+
+print(asv_taxonomy_summary)
+
+output_file <- file.path(path.quality_filtered, "Pre_1000_Read_Filter_ASV_Sample_Taxonomy_Assignments.csv")
+
+write.csv(sample_taxonomy, output_file, row.names = FALSE)
+
+```
+
+Export fasta to run in BLAST
+```{r}
+stopifnot(exists("seqtab.non1000"))
+
+datasets_dir <- file.path(path.expand(datasets_dir, "datasets"))
+
+dir.create(datasets_dir, recursive = TRUE, showWarnings = FALSE)
+
+asv_sequences <- colnames(seqtab.non1000)
+
+asv_names <- paste0("ASV_", seq_along(asv_sequences))
+
+asv_fasta <- DNAStringSet(asv_sequences)
+names(asv_fasta) <- asv_names
+
+fasta_output <- file.path(datasets_dir, "Pre_1000_Read_Filter_ASVs_for_NCBI_BLAST.fasta")
+
+writeXStringSet(asv_fasta, filepath = fasta_output, format = "fasta")
+
+stopifnot(length(asv_fasta) == ncol(seqtab.non1000))
+stopifnot(file.exists(fasta_output))
+stopifnot(identical(names(asv_fasta), asv_key$ASV))
+```
+
+Make sure BLAST file is assigned its proper column names
+```{r}
+# match column names
+blast_file <- file.path(datasets_dir, "datasets", "BLAST_hittable_no1000.csv")
+
+blast_hits <- read.csv(blast_file, header = FALSE, stringsAsFactors = FALSE, fill = TRUE)
+
+stopifnot(ncol(blast_hits) == 12)
+
+colnames(blast_hits) <- c(
+  "qseqid",
+  "sseqid",
+  "pident",
+  "length",
+  "mismatch",
+  "gapopen",
+  "qstart",
+  "qend",
+  "sstart",
+  "send",
+  "evalue",
+  "bitscore")
+
+asv_key <- data.frame(
+  qseqid = paste0("ASV_", seq_along(colnames(seqtab.non1000))),
+  asv_sequence = colnames(seqtab.non1000),
+  stringsAsFactors = FALSE)
+
+asv_key$query_length <- nchar(asv_key$asv_sequence)
+
+blast_hits <- blast_hits %>%
+  mutate(qstart = as.numeric(qstart),
+    qend = as.numeric(qend),
+    pident = as.numeric(pident),
+    evalue = as.numeric(evalue),
+    bitscore = as.numeric(bitscore)) %>%
+  left_join(asv_key, by = "qseqid")
+
+stopifnot(!any(is.na(blast_hits$asv_sequence)))
+
+blast_hits <- blast_hits %>%
+  mutate(query_cover = round(((abs(qend - qstart) + 1) / query_length) * 100, 2))
+
+
+print(blast_hits %>% 
+        filter(is.na(asv_sequence)) %>%
+        distinct(qseqid))
+
+
+print(blast_hits %>%
+    select(
+      qseqid,
+      asv_sequence,
+      sseqid,
+      pident,
+      length,
+      query_length,
+      query_cover,
+      evalue,
+      bitscore))
+
+blast_hits_filtered <- blast_hits %>%
+  filter(pident > 98, evalue < 1e-10, query_cover > 95)
+
+write.csv(blast_hits_filtered, file.path(datasets_dir, "BLAST_hittable_no1000_filtered_98identity_95coverage.csv"), row.names = FALSE)
+```
+Match all BLAST outcomes to assign taxonomy outputs
+```{r}
+# need to import the above filtered BLAST results into here
+blast_cleaned <- read.csv(
+  file.path(datasets_dir, "BLAST_hittable_no1000_filtered_98identity_95coverage.csv"),
+  stringsAsFactors = FALSE, check.names = FALSE)
+
+print(names(blast_cleaned))
+
+blast_cleaned <- blast_cleaned %>%
+  mutate(asv_sequence = toupper(trimws(asv_sequence)))
+
+asv_key <- data.frame(
+  ASV = paste0(
+    "ASV_",
+    seq_along(colnames(seqtab.non1000))),
+  asv_sequence = colnames(seqtab.non1000),
+  stringsAsFactors = FALSE)
+
+asv_key$asv_sequence <- toupper(trimws(asv_key$asv_sequence))
+
+unmatched_blast_sequences <- blast_cleaned %>%
+  filter(!asv_sequence %in% asv_key$asv_sequence) %>%
+  distinct(asv_sequence)
+
+stopifnot(nrow(unmatched_blast_sequences) == 0)
+
+blast_cleaned <- blast_cleaned %>%
+  left_join(asv_key, by = "asv_sequence")
+
+stopifnot(!any(is.na(blast_cleaned$ASV)))
+
+# prep taxonomy results for matching
+taxa_df <- as.data.frame(
+  taxa,
+  stringsAsFactors = FALSE) %>%
+  rownames_to_column("asv_sequence") %>%
+  mutate(
+    asv_sequence = toupper(trimws(asv_sequence))) %>%
+  left_join(
+    asv_key,
+    by = "asv_sequence")
+
+stopifnot(!any(is.na(taxa_df$ASV)))
+
+sample_asv <- as.data.frame(seqtab.non1000) %>%
+  rownames_to_column("sample") %>%
+  pivot_longer(cols = -sample, names_to = "asv_sequence", values_to = "reads") %>%
+  filter(reads > 0) %>%
+  mutate(asv_sequence = toupper(trimws(asv_sequence))) %>%
+  left_join(asv_key, by = "asv_sequence")
+
+# combine
+sample_taxonomy <- sample_asv %>%
+  left_join(taxa_df %>%
+      select(
+        ASV,
+        asv_sequence,
+        Kingdom,
+        Phylum,
+        Class,
+        Order,
+        Family,
+        Genus,
+        Species),
+    by = c("ASV", "asv_sequence"))
+
+# add blast
+sample_blast_taxonomy <- sample_taxonomy %>%
+  left_join(blast_cleaned %>%
+      select(-ASV), by = "asv_sequence", suffix = c("", "_BLAST")) %>%
+  arrange(sample, ASV)
+
+sample_blast_taxonomy <- sample_blast_taxonomy %>%
+  select(
+    sample,
+    ASV,
+    asv_sequence,
+    reads,
+    Kingdom,
+    Phylum,
+    Class,
+    Order,
+    Family,
+    Genus,
+    Species,
+    everything())
+
+asv_taxonomy_summary <- sample_blast_taxonomy %>%
+  distinct(
+    ASV,
+    asv_sequence,
+    Kingdom,
+    Phylum,
+    Class,
+    Order,
+    Family,
+    Genus,
+    Species) %>%
+  arrange(ASV)
+
+print(asv_taxonomy_summary, n = Inf)
+
+datasets_dir <- file.path(datasets_dir, "datasets")
+output_file <- file.path(datasets_dir, "Pre_1000_Read_Filter_Combined_BLAST_DADA2_Sample_Taxonomy.csv")
+write.csv(sample_blast_taxonomy, output_file, row.names = FALSE, na = "")
+
+# then manually identify which BLAST accession pass filters on a per ASV basis, and report those in the text 
+```
+
+Remove all sequences that are under 1000 reads in a given sample for generating tables
+```{r}
+seqtab.filtered_1000 <- seqtab.nochim
+seqtab.filtered_1000[seqtab.filtered_1000 < 1000] <- 0
+
+dim(seqtab.nochim)
+dim(seqtab.filtered_1000)
+
+sum(seqtab.nochim)
+sum(seqtab.filtered_1000)
+
+sum(colSums(seqtab.filtered_1000) > 0)
+
+asv_read_table_1000 <- as.data.frame(t(seqtab.filtered_1000))
+asv_read_table_1000$ASV <- paste0("ASV_", seq_len(nrow(asv_read_table_1000)))
+asv_read_table_1000$sequence <- rownames(asv_read_table_1000)
+asv_read_table_1000$length <- nchar(asv_read_table_1000$sequence)
+asv_read_table_1000$total_reads <- rowSums(asv_read_table_1000[, sample.names, drop = FALSE])
+
+asv_read_table_1000 <- asv_read_table_1000 %>%
+  filter(total_reads > 0) %>%
+  select(
+    ASV,
+    sequence,
+    length,
+    all_of(sample.names),
+    total_reads) %>%
+  arrange(desc(total_reads))
+
+asv_read_table_1000
+
+write.csv(asv_read_table_1000, file.path(path.quality_filtered, "nonchimeric_ASV_read_counts_min1000.csv"), row.names = FALSE)
+```
+Track reads through pipeline
+```{r}
+stopifnot(exists("sample.names"), exists("fnFs"), exists("fnRs"))
+
+stopifnot(length(sample.names) == length(fnFs), length(sample.names) == length(fnRs))
+
+names(fnFs) <- sample.names
+names(fnRs) <- sample.names
+
+count_paired_fastq <- function(forward, reverse, stage) {
+
+  if (length(forward) != length(sample.names) ||
+      length(reverse) != length(sample.names)) {
+    stop("Incorrect number of FASTQ files at stage: ", stage)
+  }
+
+  if (!all(file.exists(forward))) {
+    stop("Missing forward FASTQ files at stage: ", stage)
+  }
+
+  if (!all(file.exists(reverse))) {
+    stop("Missing reverse FASTQ files at stage: ", stage)
+  }
+
+  forward_counts <- vapply(
+    forward,
+    function(x) as.numeric(ShortRead::countFastq(x)[1]),
+    numeric(1))
+
+  reverse_counts <- vapply(
+    reverse,
+    function(x) as.numeric(ShortRead::countFastq(x)[1]),
+    numeric(1))
+
+  if (!all(forward_counts == reverse_counts)) {
+
+    mismatch <- data.frame(
+      sample = sample.names,
+      forward = forward_counts,
+      reverse = reverse_counts) %>%
+      filter(forward != reverse)
+
+    print(mismatch)
+
+    stop(
+      "Forward and reverse read counts do not match at stage: ",
+      stage)
+  }
+  setNames(forward_counts, sample.names)
+}
+
+raw_counts <- count_paired_fastq(
+  fnFs,
+  fnRs,
+  "Complete raw reads")
+
+target_primer_counts <- count_paired_fastq(
+  primerFs,
+  primerRs,
+  "Target-primer screening")
+
+cutadapt_counts <- count_paired_fastq(
+  fnFs.cut,
+  fnRs.cut,
+  "Cutadapt trimming")
+
+evidence_counts <- count_paired_fastq(
+  fnFs.evidence,
+  fnRs.evidence,
+  "Primer evidence filtering")
+
+zero_length_counts <- count_paired_fastq(
+  fnFs.zero,
+  fnRs.zero,
+  "Zero-length filtering")
+
+quality_counts <- count_paired_fastq(
+  filtFs,
+  filtRs,
+  "Quality filtering")
+
+stopifnot(exists("dadaFs"), exists("dadaRs"))
+
+stopifnot(length(dadaFs) == length(sample.names), length(dadaRs) == length(sample.names))
+
+names(dadaFs) <- sample.names
+names(dadaRs) <- sample.names
+
+forward_denoised_counts <- vapply(
+  dadaFs,
+  function(x) sum(x$denoised),
+  numeric(1))
+
+reverse_denoised_counts <- vapply(
+  dadaRs,
+  function(x) sum(x$denoised),
+  numeric(1))
+
+stopifnot(exists("mergers"))
+stopifnot(length(mergers) == length(sample.names))
+names(mergers) <- sample.names
+
+merged_counts <- vapply(
+  mergers,
+  function(x) sum(x$abundance),
+  numeric(1))
+
+get_sequence_table_counts <- function(sequence_table, stage) {
+
+  if (is.null(rownames(sequence_table))) {
+    stop("Sequence table has no sample row names: ", stage)
+  }
+
+  if (!all(sample.names %in% rownames(sequence_table))) {
+    stop("Some samples are missing from sequence table: ", stage)
+  }
+
+  result <- rowSums(
+    sequence_table[sample.names, , drop = FALSE])
+
+  setNames(as.numeric(result), sample.names)
+}
+
+stopifnot(exists("seqtab.filtered"))
+
+length_filtered_counts <- get_sequence_table_counts(
+  seqtab.filtered,
+  "Length filtering")
+
+stopifnot(exists("seqtab.nochim"))
+
+nonchimera_counts <- get_sequence_table_counts(
+  seqtab.nochim,
+  "Chimera removal")
+
+stopifnot(exists("seqtab.filtered_1000"))
+
+threshold_counts <- get_sequence_table_counts(
+  seqtab.filtered_1000,
+  "1,000-read ASV threshold")
+
+pipeline_counts <- data.frame(
+
+  Sample = sample.names,
+  Complete_raw_reads = unname(raw_counts),
+  After_target_primer_screening = unname(
+    target_primer_counts),
+  After_Cutadapt = unname(cutadapt_counts),
+  After_primer_evidence_filtering = unname(
+    evidence_counts),
+  After_zero_length_filtering = unname(
+    zero_length_counts),
+  After_quality_filtering = unname(
+    quality_counts),
+  Forward_denoised = unname(
+    forward_denoised_counts),
+  Reverse_denoised = unname(
+    reverse_denoised_counts),
+  Reads_merged = unname(merged_counts),
+  After_length_filtering = unname(
+    length_filtered_counts),
+  After_chimera_removal = unname(
+    nonchimera_counts),
+  After_1000_read_threshold = unname(
+    threshold_counts),
+  check.names = FALSE)
+
+
+stage_columns <- c(
+  "Complete_raw_reads",
+  "After_target_primer_screening",
+  "After_Cutadapt",
+  "After_primer_evidence_filtering",
+  "After_zero_length_filtering",
+  "After_quality_filtering",
+  "Forward_denoised",
+  "Reverse_denoised",
+  "Reads_merged",
+  "After_length_filtering",
+  "After_chimera_removal",
+  "After_1000_read_threshold")
+
+format_read_cell <- function(count, denominator) {
+
+  percentage <- ifelse(denominator > 0, 100 * count / denominator, 0)
+
+  paste0(format(
+      round(count),
+      big.mark = ",",
+      scientific = FALSE,
+      trim = TRUE), " (", sprintf("%.1f%%", percentage), ")")
+}
+
+formatted_table <- pipeline_counts %>%
+  rowwise() %>%
+  mutate(across(all_of(stage_columns),~ format_read_cell(.x, Complete_raw_reads))) %>%
+  ungroup()
+
+total_final_reads <- sum(threshold_counts)
+
+formatted_table <- formatted_table %>%
+  mutate(`Share of final dataset` = ifelse(
+      total_final_reads > 0,
+      sprintf("%.1f%%", 100 * threshold_counts / total_final_reads), "0.0%"))
+
+total_raw_reads <- sum(raw_counts)
+
+total_row <- data.frame(
+  Sample = "TOTAL")
+
+for (stage in stage_columns) {
+
+  stage_total <- sum(pipeline_counts[[stage]])
+
+  total_row[[stage]] <- format_read_cell(
+    stage_total,
+    total_raw_reads)
+}
+
+total_row[["Share of final dataset"]] <- "100.0%"
+
+final_tracking_table <- bind_rows(
+  formatted_table,
+  total_row)
+
+final_tracking_table <- final_tracking_table %>%
+  select(
+    Sample,
+    Complete_raw_reads,
+    After_target_primer_screening,
+    After_Cutadapt,
+    After_primer_evidence_filtering,
+    After_zero_length_filtering,
+    After_quality_filtering,
+    Forward_denoised,
+    Reverse_denoised,
+    Reads_merged,
+    After_length_filtering,
+    After_chimera_removal,
+    After_1000_read_threshold,
+    `Share of final dataset`)
+
+names(final_tracking_table) <- c(
+  "Sample",
+  "Complete raw reads",
+  "After target-primer screening",
+  "After Cutadapt",
+  "After primer evidence filtering",
+  "After zero-length filtering",
+  "After quality filtering",
+  "Forward denoised",
+  "Reverse denoised",
+  "Reads merged",
+  "After length filtering",
+  "After chimera removal",
+  "After 1,000-read threshold",
+  "Share of final dataset")
+
+
+print(final_tracking_table, n = Inf, width = Inf)
+
+
+if (!exists("path.quality_filtered")) {
+
+  stop(
+    "The output directory path.quality_filtered ",
+    "does not exist in the current R environment.")
+
+}
+
+if (!dir.exists(path.quality_filtered)) {
+  dir.create(
+    path.quality_filtered,
+    recursive = TRUE)
+}
+
+output_file <- file.path(path.quality_filtered, "Complete_DADA2_Pipeline_Read_Tracking_Table.csv")
+
+write.csv(final_tracking_table, output_file, row.names = FALSE, na = "")
+
+```
+
+Plotting 
+```{r}
+combined_file <- read.csv("~/Desktop/UW/Chapter4 Ptarmigan/datasets/total results for plotting.csv", 
+                          stringsAsFactors = FALSE, check.names = FALSE) %>%
+  janitor::clean_names()
+
+required_columns <- c(
+  "sample",
+  "asv",
+  "asv_sequence",
+  "reads",
+  "species_blast")
+
+missing_columns <- setdiff(
+  required_columns,
+  names(combined_file))
+if (length(missing_columns) > 0) {
+  stop(
+    "Missing required columns: ",
+    paste(missing_columns, collapse = ", "))
+}
+
+
+plot_data <- combined_file %>%
+  distinct(sample, asv, asv_sequence, reads, .keep_all = TRUE) %>%
+  mutate(reads = as.numeric(reads), asv = as.character(asv),
+    species_blast = trimws(as.character(species_blast)),
+    species_blast = if_else(is.na(species_blast) | 
+                              tolower(species_blast) %in% c("", "na", "n/a", "unassigned", "unclassified"),"Unassigned", species_blast))
+
+sample_order <- rownames(seqtab.non1000)
+
+plot_data <- plot_data %>%
+  filter(sample %in% sample_order)
+
+all_asvs <- plot_data %>%
+  group_by(sample, species_blast) %>%
+  summarise(reads = sum(reads, na.rm = TRUE), .groups = "drop") %>%
+  mutate(plot_set = "All ASVs")
+
+asv1_only <- plot_data %>%
+  filter(gsub("[^0-9]", "", asv) == "1") %>%
+  filter(reads > 1000) %>%
+  group_by(sample, species_blast) %>%
+  summarise(reads = sum(reads, na.rm = TRUE), .groups = "drop") %>%
+  mutate(plot_set = "ASV1 only")
+
+paired_data <- bind_rows(all_asvs, asv1_only)
+
+species_levels <- sort(unique(paired_data$species_blast))
+species_levels <- unique(c(species_levels, "Unassigned", "Taenia pisiformis"))
+species_levels <- species_levels[!is.na(species_levels) & trimws(species_levels) != ""]
+
+paired_data <- paired_data %>%
+  mutate(species_blast = if_else(is.na(species_blast) | trimws(species_blast) == "", "Unassigned", species_blast)) %>%
+  complete(sample = sample_order, plot_set = c("All ASVs", "ASV1 only"), species_blast = species_levels, fill = list(reads = 0)) %>%
+  mutate(sample = factor(sample, levels = sample_order),
+    plot_set = factor(plot_set, levels = c("All ASVs", "ASV1 only")),
+    sample_index = match(as.character(sample), sample_order), x_position = sample_index * 1.25 +
+      if_else(plot_set == "All ASVs", -0.19, 0.19))
+
+make_taxon_colors <- function(taxa) {
+  taxa <- sort(unique(taxa))
+  colors <- setNames(hcl.colors(length(taxa), palette = "Dark 3"), taxa)
+  if ("Mesocestoides canislagopodis" %in% taxa) {
+    colors["Mesocestoides canislagopodis"] <- "#AFDFEF"
+  }
+  if ("Mesocestoides" %in% taxa) {
+    colors["Mesocestoides"] <- "#AFDFEF"
+  }
+  if ("Mesocestoididae" %in% taxa) {
+    colors["Mesocestoididae"] <- "#AFDFEF"
+  }
+  if ("Platyhelminthes" %in% taxa) {
+    colors["Platyhelminthes"] <- "#AFDFEF"
+  }
+  if ("Unassigned" %in% taxa) {
+    colors["Unassigned"] <- "grey50"
+  }
+  if ("Taenia pisiformis" %in% taxa) {
+  colors["Taenia pisiformis"] <- "#CC5500"
+}
+  colors
+}
+species_colors <- make_taxon_colors(species_levels)
+
+species_plot <- ggplot(paired_data, aes(x = x_position, y = reads, fill = species_blast)) +
+  geom_col(width = 0.35, linewidth = 0.15) +
+  geom_text(aes(x = x_position, y = 0, label = if_else(plot_set == "All ASVs", "Pre", "Post")),
+    inherit.aes = TRUE, vjust = 2, size = 2.5, fontface = "plain") +
+  scale_fill_manual(values = species_colors, breaks = species_levels, drop = FALSE) +
+  scale_x_continuous(
+    breaks = seq_along(sample_order) * 1.25,
+    labels = str_remove(str_remove(sample_order, "^Pt_"), "^Connor_"),
+    expand = expansion(add = c(0.05, 0.5))) +
+  scale_y_continuous(labels = scales::comma, expand = expansion(mult = c(0, 0.05))) +
+  scale_y_break(c(5000, 50000), scales = 0.5, space = 0.08) +
+  labs(x = "Sample", y = "Read abundance", fill = "Species assignment") +
+  connor_theme
+
+species_plot
+
+ggsave(filename = file.path(datasets_dir, "All_ASVs_before1000_vs_ASV1_over1000_BLAST_Species_broken_y_axis.png"), plot = species_plot, width = 16, height = 9, dpi = 1000)
+```
