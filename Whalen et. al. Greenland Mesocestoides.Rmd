@@ -21,6 +21,7 @@ This is the code associated with the following project:
 Title: First detection of Mesocestoides canislagopodis (Rudolphi, 1810) (Krabbe, 1865) (Cestoda: Mesocestoididae) in Greenland 
 Authors: Connor Whalen, Ellen M. Reese, Malene Simon Hegelund, Aili Lage Labansen, Amy Van Cise, Kristin L. Laidre, Chelsea L. Wood 
 
+AI Disclosure: Some aspects of this code was researched using AI assistance (ChatGPT Version 5.3), but all code assistance was computational, not theoretical, and no direct copy-paste code was used in this project. 
 
 Load packages (install if needed)
 ```{r}
